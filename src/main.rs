@@ -37,6 +37,25 @@ impl Drop for PanicProof {
     }
 }
 
+const SWATCH_COLORS: [(u8, u8, u8); 16] = [
+    (255, 255, 255),
+    (0, 0, 0),
+    (255, 0, 0),
+    (0, 255, 0),
+    (0, 0, 255),
+    (255, 255, 0),
+    (0, 255, 255),
+    (255, 0, 255),
+    (192, 192, 192),
+    (128, 128, 128),
+    (64, 64, 64),
+    (255, 128, 0),
+    (255, 105, 180),
+    (128, 0, 128),
+    (0, 128, 128),
+    (139, 69, 19),
+];
+
 struct TerminalCanvas<'a> {
     pixels: &'a [Pixels],
     mode: &'a AppMode,
@@ -104,6 +123,7 @@ struct SidebarLayout {
     red_slider: Rect,
     green_slider: Rect,
     blue_slider: Rect,
+    swatches: Rect,
 }
 
 fn sidebar_layout(sidebar_area: Rect) -> SidebarLayout {
@@ -131,11 +151,18 @@ fn sidebar_layout(sidebar_area: Rect) -> SidebarLayout {
         sidebar_area.width - 15,
         1,
     );
+    let swatches = Rect::new(
+        sidebar_area.x + 2,
+        sidebar_area.y + 12,
+        sidebar_area.width - 15,
+        1,
+    );
     SidebarLayout {
         current_strip: current_color_strip,
         red_slider: red_slider_strip,
         green_slider: green_slider_strip,
         blue_slider: blue_slider_strip,
+        swatches: swatches,
     }
 }
 
@@ -319,6 +346,25 @@ fn main() -> Result<(), io::Error> {
                         }
                     }
                 }
+
+                let label = "[Swatches]";
+                let label_x = sidebar_area.x + 2;
+                let label_y = sidebar_area.y + 10;
+                for (i, ch) in label.chars().enumerate() {
+                    buf[(label_x + i as u16, label_y)]
+                        .set_symbol(&ch.to_string())
+                        .set_fg(Color::Rgb(255, 100, 100));
+                }
+                let swatches = layout.swatches;
+                let slots = ((swatches.width) / 8) as usize;
+                for i in 0..slots.min(SWATCH_COLORS.len()) {
+                    let color = SWATCH_COLORS[i];
+                    let slot_x = swatches.x + (i as u16) * 4;
+                    for dx in 0..2u16 {
+                        buf[(slot_x + dx, swatches.y)]
+                            .set_bg(Color::Rgb(color.0, color.1, color.2));
+                    }
+                }
                 let (mouse_x, _mouse_y) = mouse_pos_glow;
                 let glow = mouse_x == sidebar_area.x;
                 let grip_color = if glow { Color::Red } else { Color::DarkGray };
@@ -406,6 +452,19 @@ fn main() -> Result<(), io::Error> {
                         {
                             sidebar_sliders_drag = Some(2);
                             current_color.2 = slider_value(layout.blue_slider, mx);
+                        } else if sidebar_open
+                            && my == layout.swatches.y
+                            && mx >= layout.swatches.x
+                            && mx < layout.swatches.right()
+                        {
+                            let distance = (mx - layout.swatches.x) as usize;
+                            if distance % 6 != 3 {
+                                let index = distance / 6;
+                                let slots = ((layout.swatches.width + 1) / 6) as usize;
+                                if index < slots && index < SWATCH_COLORS.len() {
+                                    current_color = SWATCH_COLORS[index];
+                                }
+                            }
                         }
 
                         let on_panel = sidebar_open
