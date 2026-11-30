@@ -124,6 +124,7 @@ struct SidebarLayout {
     green_slider: Rect,
     blue_slider: Rect,
     swatches: Rect,
+    history: Rect,
 }
 
 fn sidebar_layout(sidebar_area: Rect) -> SidebarLayout {
@@ -151,18 +152,25 @@ fn sidebar_layout(sidebar_area: Rect) -> SidebarLayout {
         sidebar_area.width - 15,
         1,
     );
-    let swatches = Rect::new(
+    let swatches_area = Rect::new(
         sidebar_area.x + 2,
         sidebar_area.y + 12,
-        sidebar_area.width - 15,
-        1,
+        sidebar_area.width - 2,
+        8,
+    );
+    let history_area = Rect::new(
+        sidebar_area.x + 2,
+        sidebar_area.y + 16,
+        sidebar_area.width - 2,
+        8,
     );
     SidebarLayout {
         current_strip: current_color_strip,
         red_slider: red_slider_strip,
         green_slider: green_slider_strip,
         blue_slider: blue_slider_strip,
-        swatches: swatches,
+        swatches: swatches_area,
+        history: history_area,
     }
 }
 
@@ -211,6 +219,14 @@ fn slider_value(track: Rect, mx: u16) -> u8 {
     (distance as u32 * 255 / (track.width - 1) as u32) as u8
 }
 
+fn history_remember(history: &mut Vec<(u8, u8, u8)>, color: (u8, u8, u8)) {
+    history.retain(|&c| c != color);
+    history.insert(0, color);
+    if history.len() > 48 {
+        history.pop();
+    }
+}
+
 fn main() -> Result<(), io::Error> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -224,6 +240,7 @@ fn main() -> Result<(), io::Error> {
     let mut sidebar_open = false;
     let mut sidebar_width: u16 = 35;
     let mut sidebar_drag = false;
+    let mut history: Vec<(u8, u8, u8)> = Vec::new();
     let mut sidebar_sliders_drag: Option<u8> = None;
     let mut mouse_pos_glow = (0u16, 0u16);
     let mut current_color: (u8, u8, u8) = (0, 0, 0);
@@ -355,16 +372,38 @@ fn main() -> Result<(), io::Error> {
                         .set_symbol(&ch.to_string())
                         .set_fg(Color::Rgb(255, 100, 100));
                 }
-                let swatches = layout.swatches;
-                let slots = ((swatches.width) / 8) as usize;
+                let swatches_area = layout.swatches;
+                let slots = ((swatches_area.width + 1) / 4) as usize;
                 for i in 0..slots.min(SWATCH_COLORS.len()) {
                     let color = SWATCH_COLORS[i];
-                    let slot_x = swatches.x + (i as u16) * 4;
-                    for dx in 0..2u16 {
-                        buf[(slot_x + dx, swatches.y)]
+                    let slot_x = swatches_area.x + (i as u16) * 4;
+                    for dx in 0..3u16 {
+                        buf[(slot_x + dx, swatches_area.y)]
                             .set_bg(Color::Rgb(color.0, color.1, color.2));
                     }
                 }
+                let label = "[History]";
+                let label_x = sidebar_area.x + 2;
+                let label_y = sidebar_area.y + 14;
+                for (i, ch) in label.chars().enumerate() {
+                    buf[(label_x + i as u16, label_y)]
+                        .set_symbol(&ch.to_string())
+                        .set_fg(Color::Rgb(255, 100, 100));
+                }
+                let history_area = layout.history;
+                for (i, color) in history.iter().enumerate() {
+                    let row = (i / slots) as u16;
+                    let col = (i % slots) as u16;
+                    let y = history_area.y + row;
+                    if y >= history_area.bottom() {
+                        break;
+                    }
+                    for dx in 0..3u16 {
+                        let x = history_area.x + col * 4 + dx;
+                        buf[(x, y)].set_bg(Color::Rgb(color.0, color.1, color.2));
+                    }
+                }
+
                 let (mouse_x, _mouse_y) = mouse_pos_glow;
                 let glow = mouse_x == sidebar_area.x;
                 let grip_color = if glow { Color::Red } else { Color::DarkGray };
@@ -406,9 +445,10 @@ fn main() -> Result<(), io::Error> {
                         ghost_pixels.clear();
                     }
                     KeyCode::Char('1') => current_color = (0, 0, 0),
-                    KeyCode::Char('2') => current_color = (255, 0, 0),
-                    KeyCode::Char('3') => current_color = (0, 255, 0),
-                    KeyCode::Char('4') => current_color = (0, 0, 255),
+                    KeyCode::Char('2') => current_color = (255, 255, 255),
+                    KeyCode::Char('3') => current_color = (255, 0, 0),
+                    KeyCode::Char('4') => current_color = (0, 255, 0),
+                    KeyCode::Char('5') => current_color = (0, 0, 255),
                     KeyCode::Esc => {
                         drawn_pixels.clear();
                         ghost_pixels.clear();
@@ -458,11 +498,26 @@ fn main() -> Result<(), io::Error> {
                             && mx < layout.swatches.right()
                         {
                             let distance = (mx - layout.swatches.x) as usize;
-                            if distance % 6 != 3 {
-                                let index = distance / 6;
-                                let slots = ((layout.swatches.width + 1) / 6) as usize;
+                            if distance % 4 != 3 {
+                                let index = distance / 4;
+                                let slots = ((layout.swatches.width + 1) / 4) as usize;
                                 if index < slots && index < SWATCH_COLORS.len() {
                                     current_color = SWATCH_COLORS[index];
+                                }
+                            }
+                        } else if sidebar_open
+                            && my >= layout.history.y
+                            && my < layout.history.bottom()
+                            && mx >= layout.history.x
+                            && mx < layout.history.right()
+                        {
+                            let col_distance = (mx - layout.history.x) as usize;
+                            let row_distance = (my - layout.history.y) as usize;
+                            let slots = ((layout.history.width + 1) / 4) as usize;
+                            if col_distance % 4 != 3 {
+                                let index = row_distance * slots + col_distance / 4;
+                                if index < history.len() {
+                                    current_color = history[index];
                                 }
                             }
                         }
@@ -482,6 +537,7 @@ fn main() -> Result<(), io::Error> {
                                     y: my,
                                     color: current_color,
                                 });
+                                history_remember(&mut history, current_color);
                             } else if current_mode == AppMode::Eraser {
                                 drawn_pixels.retain(|p| p.x != mx || p.y != my);
                             }
@@ -552,6 +608,7 @@ fn main() -> Result<(), io::Error> {
                                         y,
                                         color: current_color,
                                     });
+                                    history_remember(&mut history, current_color);
                                 }
                             }
                         } else if current_mode == AppMode::Square {
@@ -565,6 +622,7 @@ fn main() -> Result<(), io::Error> {
                                         y,
                                         color: current_color,
                                     });
+                                    history_remember(&mut history, current_color);
                                 }
                             }
                         }
