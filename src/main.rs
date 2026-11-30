@@ -179,6 +179,11 @@ fn square_math(start: (u16, u16), mouse: (u16, u16)) -> (u16, u16) {
     (corner_x.max(0) as u16, corner_y.max(0) as u16)
 }
 
+fn slider_value(track: Rect, mx: u16) -> u8 {
+    let distance = (mx.max(track.x) - track.x).min(track.width - 1);
+    (distance as u32 * 255 / (track.width - 1) as u32) as u8
+}
+
 fn main() -> Result<(), io::Error> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -192,6 +197,7 @@ fn main() -> Result<(), io::Error> {
     let mut sidebar_open = false;
     let mut sidebar_width: u16 = 35;
     let mut sidebar_drag = false;
+    let mut sidebar_sliders_drag: Option<u8> = None;
     let mut mouse_pos_glow = (0u16, 0u16);
     let mut current_color: (u8, u8, u8) = (0, 0, 0);
     let mut shape_start: Option<(u16, u16)> = None;
@@ -264,8 +270,13 @@ fn main() -> Result<(), io::Error> {
                 let slider_count_red = current_color.0 as u16 * layout.red_slider.width / 255;
                 let red_slider = layout.red_slider;
                 for red_slider_x in red_slider.x..red_slider.right() {
+                    let position = red_slider_x - red_slider.x;
                     for red_slider_y in red_slider.y..red_slider.bottom() {
-                        buf[(red_slider_x, red_slider_y)].set_bg(Color::Rgb(255, 0, 0));
+                        if position < slider_count_red {
+                            buf[(red_slider_x, red_slider_y)].set_bg(Color::Rgb(255, 0, 0));
+                        } else {
+                            buf[(red_slider_x, red_slider_y)].set_bg(Color::DarkGray);
+                        }
                     }
                 }
                 let label = "[Green]:";
@@ -279,8 +290,13 @@ fn main() -> Result<(), io::Error> {
                 let slider_count_green = current_color.1 as u16 * layout.green_slider.width / 255;
                 let green_slider = layout.green_slider;
                 for green_slider_x in green_slider.x..green_slider.right() {
+                    let position = green_slider_x - green_slider.x;
                     for green_slider_y in green_slider.y..green_slider.bottom() {
-                        buf[(green_slider_x, green_slider_y)].set_bg(Color::Rgb(0, 255, 0));
+                        if position < slider_count_green {
+                            buf[(green_slider_x, green_slider_y)].set_bg(Color::Rgb(0, 255, 0));
+                        } else {
+                            buf[(green_slider_x, green_slider_y)].set_bg(Color::DarkGray);
+                        }
                     }
                 }
                 let label = "[Blue]:";
@@ -294,8 +310,13 @@ fn main() -> Result<(), io::Error> {
                 let slider_count_blue = current_color.2 as u16 * layout.blue_slider.width / 255;
                 let blue_slider = layout.blue_slider;
                 for blue_slider_x in blue_slider.x..blue_slider.right() {
+                    let position = blue_slider_x - blue_slider.x;
                     for blue_slider_y in blue_slider.y..blue_slider.bottom() {
-                        buf[(blue_slider_x, blue_slider_y)].set_bg(Color::Rgb(0, 0, 255));
+                        if position < slider_count_blue {
+                            buf[(blue_slider_x, blue_slider_y)].set_bg(Color::Rgb(0, 0, 255));
+                        } else {
+                            buf[(blue_slider_x, blue_slider_y)].set_bg(Color::DarkGray);
+                        }
                     }
                 }
                 let (mouse_x, _mouse_y) = mouse_pos_glow;
@@ -341,6 +362,7 @@ fn main() -> Result<(), io::Error> {
                     KeyCode::Char('1') => current_color = (0, 0, 0),
                     KeyCode::Char('2') => current_color = (255, 0, 0),
                     KeyCode::Char('3') => current_color = (0, 255, 0),
+                    KeyCode::Char('4') => current_color = (0, 0, 255),
                     KeyCode::Esc => {
                         drawn_pixels.clear();
                         ghost_pixels.clear();
@@ -360,9 +382,32 @@ fn main() -> Result<(), io::Error> {
                             sidebar_width,
                             screen.height,
                         );
+                        let layout = sidebar_layout(sidebar);
                         if sidebar_open && mx == sidebar.x {
                             sidebar_drag = true;
+                        } else if sidebar_open
+                            && my == layout.red_slider.y
+                            && mx >= layout.red_slider.x
+                            && mx < layout.red_slider.right()
+                        {
+                            sidebar_sliders_drag = Some(0);
+                            current_color.0 = slider_value(layout.red_slider, mx);
+                        } else if sidebar_open
+                            && my == layout.green_slider.y
+                            && mx >= layout.green_slider.x
+                            && mx < layout.green_slider.right()
+                        {
+                            sidebar_sliders_drag = Some(1);
+                            current_color.1 = slider_value(layout.green_slider, mx);
+                        } else if sidebar_open
+                            && my == layout.blue_slider.y
+                            && mx >= layout.blue_slider.x
+                            && mx < layout.blue_slider.right()
+                        {
+                            sidebar_sliders_drag = Some(2);
+                            current_color.2 = slider_value(layout.blue_slider, mx);
                         }
+
                         let on_panel = sidebar_open
                             && mx >= sidebar.x
                             && mx < sidebar.right()
@@ -401,8 +446,15 @@ fn main() -> Result<(), io::Error> {
                             && mx < sidebar.right()
                             && my >= sidebar.y
                             && my < sidebar.bottom();
+                        let layout = sidebar_layout(sidebar);
                         if sidebar_drag {
                             sidebar_width = (screen.width - mx).max(25).min(screen.width / 2);
+                        } else if let Some(channel) = sidebar_sliders_drag {
+                            match channel {
+                                0 => current_color.0 = slider_value(layout.red_slider, mx),
+                                1 => current_color.1 = slider_value(layout.green_slider, mx),
+                                _ => current_color.2 = slider_value(layout.blue_slider, mx),
+                            }
                         } else if !on_panel {
                             if current_mode == AppMode::Freehand {
                                 drawn_pixels.push(Pixels {
@@ -458,6 +510,7 @@ fn main() -> Result<(), io::Error> {
                             }
                         }
                         shape_start = None;
+                        sidebar_sliders_drag = None;
                         sidebar_drag = false;
                         ghost_pixels.clear();
                     }
