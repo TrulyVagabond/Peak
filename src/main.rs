@@ -13,6 +13,7 @@ use ratatui::{
     widgets::{Block, BorderType::Rounded, Borders},
 };
 
+use std::fs;
 use std::io;
 
 #[derive(PartialEq)]
@@ -37,7 +38,7 @@ impl Drop for PanicProof {
     }
 }
 
-const SWATCH_COLORS: [(u8, u8, u8); 16] = [
+const SWATCH_COLORS: [(u8, u8, u8); 15] = [
     (255, 255, 255),
     (0, 0, 0),
     (255, 0, 0),
@@ -53,8 +54,9 @@ const SWATCH_COLORS: [(u8, u8, u8); 16] = [
     (255, 105, 180),
     (128, 0, 128),
     (0, 128, 128),
-    (139, 69, 19),
 ];
+
+const SAVE_FILE: &str = "PeakTUI_History_Colors.txt";
 
 struct TerminalCanvas<'a> {
     pixels: &'a [Pixels],
@@ -156,7 +158,7 @@ fn sidebar_layout(sidebar_area: Rect) -> SidebarLayout {
         sidebar_area.x + 2,
         sidebar_area.y + 12,
         sidebar_area.width - 2,
-        8,
+        1,
     );
     let history_area = Rect::new(
         sidebar_area.x + 2,
@@ -227,6 +229,33 @@ fn history_remember(history: &mut Vec<(u8, u8, u8)>, color: (u8, u8, u8)) {
     }
 }
 
+fn history_save(history: &[(u8, u8, u8)]) {
+    let mut text = String::new();
+    for &(r, g, b) in history {
+        text.push_str(&format!("{},{},{}\n", r, g, b));
+    }
+    let _ = fs::write(SAVE_FILE, text);
+}
+
+fn history_load() -> Vec<(u8, u8, u8)> {
+    let mut history = Vec::new();
+    if let Ok(text) = fs::read_to_string(SAVE_FILE) {
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split(',').collect();
+            if parts.len() == 3 {
+                if let (Ok(r), Ok(g), Ok(b)) = (
+                    parts[0].trim().parse::<u8>(),
+                    parts[1].trim().parse::<u8>(),
+                    parts[2].trim().parse::<u8>(),
+                ) {
+                    history.push((r, g, b));
+                }
+            }
+        }
+    }
+    history
+}
+
 fn main() -> Result<(), io::Error> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -240,10 +269,10 @@ fn main() -> Result<(), io::Error> {
     let mut sidebar_open = false;
     let mut sidebar_width: u16 = 35;
     let mut sidebar_drag = false;
-    let mut history: Vec<(u8, u8, u8)> = Vec::new();
+    let mut history = history_load();
     let mut sidebar_sliders_drag: Option<u8> = None;
     let mut mouse_pos_glow = (0u16, 0u16);
-    let mut current_color: (u8, u8, u8) = (0, 0, 0);
+    let mut current_color: (u8, u8, u8) = (255, 255, 255);
     let mut shape_start: Option<(u16, u16)> = None;
     let _guard = PanicProof;
 
@@ -637,6 +666,6 @@ fn main() -> Result<(), io::Error> {
             }
         }
     }
-
+    history_save(&history);
     Ok(())
 }
