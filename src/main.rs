@@ -127,6 +127,7 @@ struct SidebarLayout {
     blue_slider: Rect,
     swatches: Rect,
     history: Rect,
+    code_input: Rect,
 }
 
 fn sidebar_layout(sidebar_area: Rect) -> SidebarLayout {
@@ -166,6 +167,12 @@ fn sidebar_layout(sidebar_area: Rect) -> SidebarLayout {
         sidebar_area.width - 2,
         8,
     );
+    let code_input_box = Rect::new(
+        sidebar_area.x + 2,
+        sidebar_area.y + 27,
+        sidebar_area.width - 4,
+        sidebar_area.height.saturating_sub(28),
+    );
     SidebarLayout {
         current_strip: current_color_strip,
         red_slider: red_slider_strip,
@@ -173,6 +180,7 @@ fn sidebar_layout(sidebar_area: Rect) -> SidebarLayout {
         blue_slider: blue_slider_strip,
         swatches: swatches_area,
         history: history_area,
+        code_input: code_input_box,
     }
 }
 
@@ -256,6 +264,40 @@ fn history_load() -> Vec<(u8, u8, u8)> {
     history
 }
 
+fn parse_color_code(text: &str) -> Option<(u8, u8, u8)> {
+    let text = text.trim();
+    if text.contains(',') {
+        let parts: Vec<&str> = text.split(',').collect();
+        if parts.len() == 3 {
+            if let (Ok(r), Ok(g), Ok(b)) = (
+                parts[0].trim().parse::<u8>(),
+                parts[1].trim().parse::<u8>(),
+                parts[2].trim().parse::<u8>(),
+            ) {
+                return Some((r, g, b));
+            }
+        }
+        None
+    } else if let Some(hex) = text.strip_prefix('#') {
+        parse_hex(hex)
+    } else {
+        parse_hex(text)
+    }
+}
+
+fn parse_hex(hex: &str) -> Option<(u8, u8, u8)> {
+    if hex.is_ascii() && hex.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&hex[0..2], 16),
+            u8::from_str_radix(&hex[2..4], 16),
+            u8::from_str_radix(&hex[4..6], 16),
+        ) {
+            return Some((r, g, b));
+        }
+    }
+    None
+}
+
 fn main() -> Result<(), io::Error> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -270,6 +312,8 @@ fn main() -> Result<(), io::Error> {
     let mut sidebar_width: u16 = 35;
     let mut sidebar_drag = false;
     let mut history = history_load();
+    let mut color_input = String::new();
+    let mut typing = false;
     let mut sidebar_sliders_drag: Option<u8> = None;
     let mut mouse_pos_glow = (0u16, 0u16);
     let mut current_color: (u8, u8, u8) = (255, 255, 255);
@@ -432,6 +476,38 @@ fn main() -> Result<(), io::Error> {
                         buf[(x, y)].set_bg(Color::Rgb(color.0, color.1, color.2));
                     }
                 }
+                let code_input = layout.code_input;
+                if code_input.y < sidebar_area.bottom() {
+                    let label = "[Color Codes]";
+                    let label_x = sidebar_area.x + 2;
+                    let label_y = sidebar_area.y + 25;
+                    for (i, ch) in label.chars().enumerate() {
+                        buf[(label_x + i as u16, label_y)]
+                            .set_symbol(&ch.to_string())
+                            .set_fg(Color::Rgb(255, 100, 100));
+                    }
+                    for x in code_input.x..code_input.right() {
+                        for y in code_input.y..code_input.bottom() {
+                            buf[(x, y)].set_bg(Color::Rgb(40, 40, 40));
+                        }
+                    }
+                    let shown = if typing {
+                        format!("{}_", color_input)
+                    } else {
+                        format!(
+                            "{:02X}{:02X}{:02X}",
+                            current_color.0, current_color.1, current_color.2
+                        )
+                    };
+                    for (i, ch) in shown.chars().enumerate() {
+                        let x = code_input.x + 1 + i as u16;
+                        if x < code_input.right() {
+                            buf[(x, code_input.y)]
+                                .set_symbol(&ch.to_string())
+                                .set_fg(Color::White);
+                        }
+                    }
+                }
 
                 let (mouse_x, _mouse_y) = mouse_pos_glow;
                 let glow = mouse_x == sidebar_area.x;
@@ -451,41 +527,63 @@ fn main() -> Result<(), io::Error> {
 
         if event::poll(std::time::Duration::from_millis(16))? {
             match event::read()? {
-                Event::Key(key) => match key.code {
-                    KeyCode::Char('q') => break,
-                    KeyCode::Char('f') => {
-                        current_mode = AppMode::Freehand;
-                        ghost_pixels.clear();
+                Event::Key(key) => {
+                    if typing {
+                        match key.code {
+                            KeyCode::Enter => {
+                                if let Some(color) = parse_color_code(&color_input) {
+                                    current_color = color;
+                                    color_input.clear();
+                                    typing = false;
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                color_input.pop();
+                            }
+                            KeyCode::Esc => {
+                                color_input.clear();
+                                typing = false
+                            }
+                            KeyCode::Char(c) => color_input.push(c),
+                            _ => {}
+                        }
+                    } else {
+                        match key.code {
+                            KeyCode::Char('q') => break,
+                            KeyCode::Char('f') => {
+                                current_mode = AppMode::Freehand;
+                                ghost_pixels.clear();
+                            }
+                            KeyCode::Char('r') => {
+                                current_mode = AppMode::Rectangle;
+                                ghost_pixels.clear();
+                            }
+                            KeyCode::Char('e') => {
+                                current_mode = AppMode::Eraser;
+                                ghost_pixels.clear();
+                            }
+                            KeyCode::Char('s') => {
+                                current_mode = AppMode::Square;
+                                ghost_pixels.clear();
+                            }
+                            KeyCode::Char('c') => {
+                                sidebar_open = !sidebar_open;
+                                ghost_pixels.clear();
+                            }
+                            KeyCode::Char('1') => current_color = (0, 0, 0),
+                            KeyCode::Char('2') => current_color = (255, 255, 255),
+                            KeyCode::Char('3') => current_color = (255, 0, 0),
+                            KeyCode::Char('4') => current_color = (0, 255, 0),
+                            KeyCode::Char('5') => current_color = (0, 0, 255),
+                            KeyCode::Esc => {
+                                drawn_pixels.clear();
+                                ghost_pixels.clear();
+                                shape_start = None;
+                            }
+                            _ => {}
+                        }
                     }
-                    KeyCode::Char('r') => {
-                        current_mode = AppMode::Rectangle;
-                        ghost_pixels.clear();
-                    }
-                    KeyCode::Char('e') => {
-                        current_mode = AppMode::Eraser;
-                        ghost_pixels.clear();
-                    }
-                    KeyCode::Char('s') => {
-                        current_mode = AppMode::Square;
-                        ghost_pixels.clear();
-                    }
-                    KeyCode::Char('c') => {
-                        sidebar_open = !sidebar_open;
-                        ghost_pixels.clear();
-                    }
-                    KeyCode::Char('1') => current_color = (0, 0, 0),
-                    KeyCode::Char('2') => current_color = (255, 255, 255),
-                    KeyCode::Char('3') => current_color = (255, 0, 0),
-                    KeyCode::Char('4') => current_color = (0, 255, 0),
-                    KeyCode::Char('5') => current_color = (0, 0, 255),
-                    KeyCode::Esc => {
-                        drawn_pixels.clear();
-                        ghost_pixels.clear();
-                        shape_start = None;
-                    }
-                    _ => {}
-                },
-
+                }
                 Event::Mouse(mouse_event) => match mouse_event.kind {
                     MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
                         let mx = mouse_event.column;
@@ -498,6 +596,7 @@ fn main() -> Result<(), io::Error> {
                             screen.height,
                         );
                         let layout = sidebar_layout(sidebar);
+                        typing = false;
                         if sidebar_open && mx == sidebar.x {
                             sidebar_drag = true;
                         } else if sidebar_open
@@ -549,6 +648,14 @@ fn main() -> Result<(), io::Error> {
                                     current_color = history[index];
                                 }
                             }
+                        } else if sidebar_open
+                            && my >= layout.code_input.y
+                            && my < layout.code_input.bottom()
+                            && mx >= layout.code_input.x
+                            && mx < layout.code_input.right()
+                        {
+                            typing = true;
+                            color_input.clear();
                         }
 
                         let on_panel = sidebar_open
