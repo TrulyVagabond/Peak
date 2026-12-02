@@ -1,5 +1,7 @@
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, MouseEventKind},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseEventKind,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -114,6 +116,7 @@ impl<'a> Widget for TerminalCanvas<'a> {
     }
 }
 
+#[derive(Clone)]
 struct Pixels {
     x: u16,
     y: u16,
@@ -306,6 +309,8 @@ fn main() -> Result<(), io::Error> {
     let mut terminal = Terminal::new(backend)?;
 
     let mut drawn_pixels: Vec<Pixels> = Vec::new();
+    let mut undo: Vec<Vec<Pixels>> = Vec::new();
+    let mut redo: Vec<Vec<Pixels>> = Vec::new();
     let mut ghost_pixels: Vec<(u16, u16)> = Vec::new();
     let mut current_mode = AppMode::Freehand;
     let mut sidebar_open = false;
@@ -544,11 +549,25 @@ fn main() -> Result<(), io::Error> {
                                 color_input.clear();
                                 typing = false
                             }
-                            KeyCode::Char(c) => color_input.push(c),
+                            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                color_input.push(c)
+                            }
                             _ => {}
                         }
                     } else {
                         match key.code {
+                            KeyCode::Char('z') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                if let Some(snapshot) = undo.pop() {
+                                    redo.push(drawn_pixels.clone());
+                                    drawn_pixels = snapshot;
+                                }
+                            }
+                            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                if let Some(snapshot) = redo.pop() {
+                                    undo.push(drawn_pixels.clone());
+                                    drawn_pixels = snapshot;
+                                }
+                            }
                             KeyCode::Char('q') => break,
                             KeyCode::Char('f') => {
                                 current_mode = AppMode::Freehand;
@@ -576,6 +595,8 @@ fn main() -> Result<(), io::Error> {
                             KeyCode::Char('4') => current_color = (0, 255, 0),
                             KeyCode::Char('5') => current_color = (0, 0, 255),
                             KeyCode::Esc => {
+                                undo.push(drawn_pixels.clone());
+                                redo.clear();
                                 drawn_pixels.clear();
                                 ghost_pixels.clear();
                                 shape_start = None;
@@ -666,6 +687,11 @@ fn main() -> Result<(), io::Error> {
                         if sidebar_drag {
                             sidebar_width = (screen.width - mx).max(25).min(screen.width / 2)
                         } else if !on_panel {
+                            undo.push(drawn_pixels.clone());
+                            if undo.len() > 50 {
+                                undo.remove(0);
+                            }
+                            redo.clear();
                             shape_start = Some((mx, my));
                             if current_mode == AppMode::Freehand {
                                 drawn_pixels.push(Pixels {
