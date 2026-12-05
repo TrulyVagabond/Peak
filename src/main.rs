@@ -12,14 +12,111 @@ use ratatui::{
     layout::Rect,
     prelude::{Buffer, Widget},
     style::{Color, Style, Styled},
-    widgets::{Block, BorderType::Rounded, Borders},
+    widgets::{Block, BorderType, BorderType::Rounded, Borders, Clear, Paragraph},
 };
 
-use std::fs;
 use std::io;
+use std::{cell, fs};
+
+#[derive(PartialEq, Clone, Copy)]
+enum AppMode {
+    Freestyle,
+    Widgets,
+}
 
 #[derive(PartialEq)]
-enum AppMode {
+enum MenuState {
+    Closed,
+    Choose,
+    Palette,
+}
+
+#[derive(Clone)]
+enum BorderKind {
+    Sharp,
+    Rounded,
+    Thick,
+    Double,
+}
+
+#[derive(Clone)]
+enum WidgetKind {
+    Box { border: BorderKind },
+    Button { border: Option<BorderKind> },
+}
+
+struct PaletteEntry {
+    label: &'static str,
+    kind: WidgetKind,
+}
+
+const PALETTE: &[PaletteEntry] = &[
+    PaletteEntry {
+        label: "Box Sharp",
+        kind: WidgetKind::Box {
+            border: BorderKind::Sharp,
+        },
+    },
+    PaletteEntry {
+        label: "Box Rounded",
+        kind: WidgetKind::Box {
+            border: BorderKind::Rounded,
+        },
+    },
+    PaletteEntry {
+        label: "Box Thick",
+        kind: WidgetKind::Box {
+            border: BorderKind::Thick,
+        },
+    },
+    PaletteEntry {
+        label: "Box Double",
+        kind: WidgetKind::Box {
+            border: BorderKind::Double,
+        },
+    },
+    PaletteEntry {
+        label: "Button Solid",
+        kind: WidgetKind::Button { border: None },
+    },
+    PaletteEntry {
+        label: "Button Sharp",
+        kind: WidgetKind::Button {
+            border: Some(BorderKind::Sharp),
+        },
+    },
+    PaletteEntry {
+        label: "Button Rounded",
+        kind: WidgetKind::Button {
+            border: Some(BorderKind::Rounded),
+        },
+    },
+    PaletteEntry {
+        label: "Button Double",
+        kind: WidgetKind::Button {
+            border: Some(BorderKind::Double),
+        },
+    },
+];
+
+#[derive(Clone)]
+struct PlacedWidget {
+    kind: WidgetKind,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    color: (u8, u8, u8),
+}
+
+#[derive(Clone, Copy)]
+enum MenuRow {
+    Header(&'static str),
+    Entry(usize),
+}
+
+#[derive(PartialEq)]
+enum FreestyleModes {
     Freehand,
     Rectangle,
     Square,
@@ -62,7 +159,7 @@ const SAVE_FILE: &str = "PeakTUI_History_Colors.txt";
 
 struct TerminalCanvas<'a> {
     pixels: &'a [Pixels],
-    mode: &'a AppMode,
+    mode: &'a FreestyleModes,
     ghost_pixels: &'a [(u16, u16)],
     hide_right_border: bool,
 }
@@ -70,10 +167,10 @@ struct TerminalCanvas<'a> {
 impl<'a> Widget for TerminalCanvas<'a> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let mode_name = match self.mode {
-            AppMode::Freehand => "Freehand",
-            AppMode::Rectangle => "Rectangle",
-            AppMode::Eraser => "Eraser",
-            AppMode::Square => "Square",
+            FreestyleModes::Freehand => "Freehand",
+            FreestyleModes::Rectangle => "Rectangle",
+            FreestyleModes::Eraser => "Eraser",
+            FreestyleModes::Square => "Square",
         };
 
         let borders = if self.hide_right_border {
@@ -114,6 +211,21 @@ impl<'a> Widget for TerminalCanvas<'a> {
             }
         }
     }
+}
+
+fn palette_menu_rows() -> Vec<MenuRow> {
+    vec![
+        MenuRow::Header("Boxes"),
+        MenuRow::Entry(0),
+        MenuRow::Entry(1),
+        MenuRow::Entry(2),
+        MenuRow::Entry(3),
+        MenuRow::Header("Buttons"),
+        MenuRow::Entry(4),
+        MenuRow::Entry(5),
+        MenuRow::Entry(6),
+        MenuRow::Entry(7),
+    ]
 }
 
 #[derive(Clone)]
@@ -204,6 +316,77 @@ fn rectangle_pixels(start: (u16, u16), end: (u16, u16)) -> Vec<(u16, u16)> {
     }
 
     dots
+}
+
+fn paint_cell(buf: &mut Buffer, bounds: Rect, x: u16, y: u16, ch: char, fg: Color, bg: Color) {
+    if x < bounds.x || y < bounds.y || x >= bounds.x + bounds.width || y >= bounds.y + bounds.height
+    {
+        return;
+    }
+    let cell = buf.get_mut(x, y);
+    cell.set_char(ch);
+    cell.set_fg(fg);
+    cell.set_bg(bg);
+}
+
+fn shade(color: (u8, u8, u8), dim: bool) -> (u8, u8, u8) {
+    if dim {
+        (color.0 / 2, color.1 / 2, color.2 / 2)
+    } else {
+        color
+    }
+}
+
+fn border_glyphs(border: &BorderKind) -> (char, char, char, char, char, char) {
+    match border {
+        BorderKind::Sharp => ('┌', '┐', '└', '┘', '─', '│'),
+        BorderKind::Rounded => ('╭', '╮', '╰', '╯', '─', '│'),
+        BorderKind::Double => ('╔', '╗', '╚', '╝', '═', '║'),
+        BorderKind::Thick => ('┏', '┓', '┗', '┛', '━', '┃'),
+    }
+}
+
+fn draw_border(
+    buf: &mut Buffer,
+    bounds: Rect,
+    area: Rect,
+    border: &BorderKind,
+    color: (u8, u8, u8),
+    dim: bool,
+) {
+    let (tl, tr, bl, br, horiz, vert) = border_glyphs(border);
+    let (cr, cg, cb) = shade(color, dim);
+    let fg = Color::Rgb(cr, cg, cb);
+
+    let right = area.x + area.width.saturating_sub(1);
+    let bottom = area.y + area.height.saturating_sub(1);
+
+    if area.width >= 2 && area.height >= 2 {
+        paint_cell(buf, bounds, area.x, area.y, tl, fg, Color::Reset);
+        paint_cell(buf, bounds, right, area.y, tr, fg, Color::Reset);
+        paint_cell(buf, bounds, area.x, bottom, bl, fg, Color::Reset);
+        paint_cell(buf, bounds, right, bottom, br, fg, Color::Reset);
+
+        for x in (area.x + 1)..right {
+            paint_cell(buf, bounds, x, area.y, horiz, fg, Color::Reset);
+            paint_cell(buf, bounds, x, bottom, horiz, fg, Color::Reset);
+        }
+
+        for y in (area.y + 1)..bottom {
+            paint_cell(buf, bounds, area.x, y, vert, fg, Color::Reset);
+            paint_cell(buf, bounds, right, y, vert, fg, Color::Reset);
+        }
+    } else if area.width == 1 && area.height == 1 {
+        paint_cell(buf, bounds, area.x, area.y, tl, fg, Color::Reset);
+    } else if area.width == 1 {
+        for y in area.y..=bottom {
+            paint_cell(buf, bounds, area.x, y, vert, fg, Color::Reset);
+        }
+    } else {
+        for x in area.x..=right {
+            paint_cell(buf, bounds, x, area.y, horiz, fg, Color::Reset);
+        }
+    }
 }
 
 fn square_math(start: (u16, u16), mouse: (u16, u16)) -> (u16, u16) {
@@ -312,7 +495,15 @@ fn main() -> Result<(), io::Error> {
     let mut undo: Vec<Vec<Pixels>> = Vec::new();
     let mut redo: Vec<Vec<Pixels>> = Vec::new();
     let mut ghost_pixels: Vec<(u16, u16)> = Vec::new();
-    let mut current_mode = AppMode::Freehand;
+    let mut current_mode = FreestyleModes::Freehand;
+    let mut app_mode = AppMode::Freestyle;
+    let mut menu = MenuState::Closed;
+    let mut menu_scroll: u16 = 0;
+    let mut selected_widget: Option<usize> = None;
+    let mut widget_start: Option<(u16, u16)> = None;
+    let mut widget_end: (u16, u16) = (0, 0);
+    let mut widgets: Vec<PlacedWidget> = Vec::new();
+    let mut menu_inner = Rect::default();
     let mut sidebar_open = false;
     let mut sidebar_width: u16 = 35;
     let mut sidebar_drag = false;
@@ -570,19 +761,19 @@ fn main() -> Result<(), io::Error> {
                             }
                             KeyCode::Char('q') => break,
                             KeyCode::Char('f') => {
-                                current_mode = AppMode::Freehand;
+                                current_mode = FreestyleModes::Freehand;
                                 ghost_pixels.clear();
                             }
                             KeyCode::Char('r') => {
-                                current_mode = AppMode::Rectangle;
+                                current_mode = FreestyleModes::Rectangle;
                                 ghost_pixels.clear();
                             }
                             KeyCode::Char('e') => {
-                                current_mode = AppMode::Eraser;
+                                current_mode = FreestyleModes::Eraser;
                                 ghost_pixels.clear();
                             }
                             KeyCode::Char('s') => {
-                                current_mode = AppMode::Square;
+                                current_mode = FreestyleModes::Square;
                                 ghost_pixels.clear();
                             }
                             KeyCode::Char('c') => {
@@ -693,14 +884,14 @@ fn main() -> Result<(), io::Error> {
                             }
                             redo.clear();
                             shape_start = Some((mx, my));
-                            if current_mode == AppMode::Freehand {
+                            if current_mode == FreestyleModes::Freehand {
                                 drawn_pixels.push(Pixels {
                                     x: mx,
                                     y: my,
                                     color: current_color,
                                 });
                                 history_remember(&mut history, current_color);
-                            } else if current_mode == AppMode::Eraser {
+                            } else if current_mode == FreestyleModes::Eraser {
                                 drawn_pixels.retain(|p| p.x != mx || p.y != my);
                             }
                         }
@@ -733,19 +924,19 @@ fn main() -> Result<(), io::Error> {
                                 _ => current_color.2 = slider_value(layout.blue_slider, mx),
                             }
                         } else if !on_panel {
-                            if current_mode == AppMode::Freehand {
+                            if current_mode == FreestyleModes::Freehand {
                                 drawn_pixels.push(Pixels {
                                     x: mx,
                                     y: my,
                                     color: current_color,
                                 });
-                            } else if current_mode == AppMode::Eraser {
+                            } else if current_mode == FreestyleModes::Eraser {
                                 drawn_pixels.retain(|p| p.x != mx || p.y != my);
-                            } else if current_mode == AppMode::Rectangle {
+                            } else if current_mode == FreestyleModes::Rectangle {
                                 if let Some((start_x, start_y)) = shape_start {
                                     ghost_pixels = rectangle_pixels((start_x, start_y), (mx, my));
                                 }
-                            } else if current_mode == AppMode::Square {
+                            } else if current_mode == FreestyleModes::Square {
                                 if let Some((start_x, start_y)) = shape_start {
                                     let (end_x, end_y) = square_math((start_x, start_y), (mx, my));
                                     ghost_pixels =
@@ -760,7 +951,7 @@ fn main() -> Result<(), io::Error> {
                     }
 
                     MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
-                        if current_mode == AppMode::Rectangle {
+                        if current_mode == FreestyleModes::Rectangle {
                             if let Some((start_x, start_y)) = shape_start {
                                 let mx = mouse_event.column;
                                 let my = mouse_event.row;
@@ -773,7 +964,7 @@ fn main() -> Result<(), io::Error> {
                                     history_remember(&mut history, current_color);
                                 }
                             }
-                        } else if current_mode == AppMode::Square {
+                        } else if current_mode == FreestyleModes::Square {
                             if let Some((start_x, start_y)) = shape_start {
                                 let mx = mouse_event.column;
                                 let my = mouse_event.row;
