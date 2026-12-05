@@ -2,17 +2,16 @@ use crossterm::{
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseEventKind,
     },
-    execute, style,
+    execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 
 use ratatui::{
-    Terminal,
+    Frame, Terminal,
     backend::CrosstermBackend,
     layout::Rect,
     prelude::{Buffer, Widget},
     style::{Color, Style, Styled},
-    text,
     widgets::{
         Block,
         BorderType::{self, Rounded},
@@ -20,8 +19,8 @@ use ratatui::{
     },
 };
 
+use std::fs;
 use std::io;
-use std::{cell, fs};
 
 #[derive(PartialEq, Clone, Copy)]
 enum AppMode {
@@ -328,10 +327,11 @@ fn paint_cell(buf: &mut Buffer, bounds: Rect, x: u16, y: u16, ch: char, fg: Colo
     {
         return;
     }
-    let cell = buf.get_mut(x, y);
-    cell.set_char(ch);
-    cell.set_fg(fg);
-    cell.set_bg(bg);
+    if let Some(cell) = buf.cell_mut((x, y)) {
+        cell.set_char(ch);
+        cell.set_fg(fg);
+        cell.set_bg(bg);
+    }
 }
 
 fn shade(color: (u8, u8, u8), dim: bool) -> (u8, u8, u8) {
@@ -584,6 +584,170 @@ fn render_menu(
     inner
 }
 
+fn rect_from_points(ax: u16, ay: u16, bx: u16, by: u16) -> Rect {
+    let x = ax.min(bx);
+    let y = ay.min(by);
+    Rect {
+        x,
+        y,
+        width: ax.max(bx) - x + 1,
+        height: ay.max(by) - y + 1,
+    }
+}
+
+fn widget_rect_from_drag(start: (u16, u16), end: (u16, u16)) -> Rect {
+    if start == end {
+        Rect {
+            x: start.0,
+            y: start.1,
+            width: 10,
+            height: 3,
+        }
+    } else {
+        rect_from_points(start.0, start.1, end.0, end.1)
+    }
+}
+
+fn render_widgets(
+    frame: &mut Frame,
+    canvas: Rect,
+    widgets: &[PlacedWidget],
+    widget_start: Option<(u16, u16)>,
+    widget_end: (u16, u16),
+    selected: Option<usize>,
+    current_color: (u8, u8, u8),
+) {
+    let buf = frame.buffer_mut();
+    for w in widgets {
+        let area = Rect {
+            x: w.x,
+            y: w.y,
+            width: w.w,
+            height: w.h,
+        };
+        draw_widget(buf, canvas, area, &w.kind, w.color, false);
+    }
+    if let (Some(start), Some(index)) = (widget_start, selected) {
+        let area = widget_rect_from_drag(start, widget_end);
+        draw_widget(buf, canvas, area, &PALETTE[index].kind, current_color, true);
+    }
+}
+
+fn render_mode_hint(frame: &mut Frame, app_mode: &AppMode, selected: Option<usize>) {
+    let screen = frame.area();
+    if screen.width < 40 {
+        return;
+    }
+    let text = match (app_mode, selected) {
+        (AppMode::Freestyle, _) => "Freestyle · Tab: widgets".to_string(),
+        (AppMode::Widgets, Some(i)) => format!("Widgets: {} · Tab: menu", PALETTE[i].label),
+        (AppMode::Widgets, None) => "Widgets · Tab: pick a widget".to_string(),
+    };
+    let text_w = text.chars().count() as u16;
+    let x = screen.width.saturating_sub(text_w + 1);
+    frame.render_widget(
+        Paragraph::new(text),
+        Rect {
+            x,
+            y: 0,
+            width: text_w,
+            height: 1,
+        },
+    );
+}
+
+fn menu_key(code: KeyCode, menu: &mut MenuState, scroll: &mut u16) -> bool {
+    if *menu == MenuState::Closed {
+        return false;
+    }
+    match code {
+        KeyCode::Tab | KeyCode::Esc => {
+            *menu = if *menu == MenuState::Palette {
+                MenuState::Choose
+            } else {
+                MenuState::Closed
+            };
+            *scroll = 0;
+        }
+        _ => {}
+    }
+    true
+}
+
+fn menu_row_at(inner: Rect, scroll: u16, my: u16, row_count: u16) -> Option<u16> {
+    if my < inner.y || my >= inner.y + inner.height {
+        return None;
+    }
+    let index = (my - inner.y + scroll) / MENU_ROW_H;
+    if index >= row_count {
+        return None;
+    }
+    if index * MENU_ROW_H < scroll {
+        return None;
+    }
+    let y = inner.y + index * MENU_ROW_H - scroll;
+    if y + 3 > inner.y + inner.height {
+        return None;
+    }
+    Some(index)
+}
+
+fn menu_pick(
+    mx: u16,
+    my: u16,
+    menu_inner: Rect,
+    app_mode: &mut AppMode,
+    menu: &mut MenuState,
+    scroll: &mut u16,
+    selected_widget: &mut Option<usize>,
+) {
+    let inside_menu = mx >= menu_inner.x
+        && mx < menu_inner.x + menu_inner.width
+        && my >= menu_inner.y
+        && my < menu_inner.y + menu_inner.height;
+    if !inside_menu {
+        *menu = MenuState::Closed;
+        return;
+    }
+    let row_count: u16 = match menu {
+        MenuState::Choose => 2,
+        MenuState::Palette => palette_menu_rows().len() as u16,
+        MenuState::Closed => return,
+    };
+    let index = match menu_row_at(menu_inner, *scroll, my, row_count) {
+        Some(i) => i,
+        None => return,
+    };
+    match menu {
+        MenuState::Choose => {
+            if index == 0 {
+                *app_mode = AppMode::Freestyle;
+                *menu = MenuState::Closed;
+            } else if index == 1 {
+                *app_mode = AppMode::Widgets;
+                *menu = MenuState::Palette;
+                *scroll = 0;
+            }
+        }
+        MenuState::Palette => {
+            if let MenuRow::Entry(i) = palette_menu_rows()[index as usize] {
+                *selected_widget = Some(i);
+                *menu = MenuState::Closed;
+            }
+        }
+        MenuState::Closed => {}
+    }
+}
+
+fn menu_max_scroll(menu: &MenuState, inner: Rect) -> u16 {
+    let rows: u16 = match menu {
+        MenuState::Choose => 2,
+        MenuState::Palette => palette_menu_rows().len() as u16,
+        MenuState::Closed => 0,
+    };
+    (rows * MENU_ROW_H).saturating_sub(inner.height)
+}
+
 fn square_math(start: (u16, u16), mouse: (u16, u16)) -> (u16, u16) {
     let (start_x, start_y) = start;
     let (mx, my) = mouse;
@@ -608,6 +772,12 @@ fn square_math(start: (u16, u16), mouse: (u16, u16)) -> (u16, u16) {
 fn slider_value(track: Rect, mx: u16) -> u8 {
     let distance = (mx.max(track.x) - track.x).min(track.width - 1);
     (distance as u32 * 255 / (track.width - 1) as u32) as u8
+}
+
+#[derive(Clone)]
+struct Snapshot {
+    pixels: Vec<Pixels>,
+    widgets: Vec<PlacedWidget>,
 }
 
 fn history_remember(history: &mut Vec<(u8, u8, u8)>, color: (u8, u8, u8)) {
@@ -941,7 +1111,22 @@ fn main() -> Result<(), io::Error> {
                             _ => {}
                         }
                     } else {
+                        if menu_key(key.code, &mut menu, &mut menu_scroll) {
+                            continue;
+                        }
                         match key.code {
+                            KeyCode::Tab => {
+                                widget_start = None;
+                                menu = if app_mode == AppMode::Widgets {
+                                    MenuState::Palette
+                                } else {
+                                    MenuState::Choose
+                                };
+                                menu_scroll = 0;
+                            }
+                            KeyCode::Esc => {
+                                widget_start = None;
+                            }
                             KeyCode::Char('z') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                                 if let Some(snapshot) = undo.pop() {
                                     redo.push(drawn_pixels.clone());
@@ -980,12 +1165,14 @@ fn main() -> Result<(), io::Error> {
                             KeyCode::Char('3') => current_color = (255, 0, 0),
                             KeyCode::Char('4') => current_color = (0, 255, 0),
                             KeyCode::Char('5') => current_color = (0, 0, 255),
-                            KeyCode::Esc => {
+                            KeyCode::Delete => {
                                 undo.push(drawn_pixels.clone());
                                 redo.clear();
                                 drawn_pixels.clear();
                                 ghost_pixels.clear();
                                 shape_start = None;
+                                widgets.clear();
+                                widget_start = None;
                             }
                             _ => {}
                         }
@@ -1002,6 +1189,18 @@ fn main() -> Result<(), io::Error> {
                             sidebar_width,
                             screen.height,
                         );
+                        if menu != MenuState::Closed {
+                            menu_pick(
+                                mx,
+                                my,
+                                menu_inner,
+                                &mut app_mode,
+                                &mut menu,
+                                &mut menu_scroll,
+                                &mut selected_widget,
+                            );
+                            continue;
+                        }
                         let layout = sidebar_layout(sidebar);
                         typing = false;
                         if sidebar_open && mx == sidebar.x {
@@ -1065,6 +1264,39 @@ fn main() -> Result<(), io::Error> {
                             color_input.clear();
                         }
 
+                        let canvas_bounds = if sidebar_open {
+                            Rect::new(area.x, area.y, area.width - sidebar_width, area.height)
+                        } else {
+                            area
+                        };
+                        render_widgets(
+                            f,
+                            canvas_bounds,
+                            &widgets,
+                            widget_start,
+                            widget_end,
+                            selected_widget,
+                            current_color,
+                        );
+                        render_mode_hint(f, &app_mode, selected_widget);
+                        menu_inner = render_menu(
+                            f,
+                            &app_mode,
+                            &menu,
+                            menu_scroll,
+                            selected_widget,
+                            current_color,
+                        );
+                        if app_mode == AppMode::Widgets {
+                            if selected_widget.is_none() {
+                                menu = MenuState::Palette;
+                                menu_scroll = 0;
+                            } else {
+                                widget_start = Some((mx, my));
+                                widget_end = (mx, my);
+                            }
+                            continue;
+                        }
                         let on_panel = sidebar_open
                             && mx >= sidebar.x
                             && mx < sidebar.right()
