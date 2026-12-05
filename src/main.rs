@@ -2,7 +2,7 @@ use crossterm::{
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseEventKind,
     },
-    execute,
+    execute, style,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 
@@ -12,7 +12,12 @@ use ratatui::{
     layout::Rect,
     prelude::{Buffer, Widget},
     style::{Color, Style, Styled},
-    widgets::{Block, BorderType, BorderType::Rounded, Borders, Clear, Paragraph},
+    text,
+    widgets::{
+        Block,
+        BorderType::{self, Rounded},
+        Borders, Clear, Paragraph,
+    },
 };
 
 use std::io;
@@ -387,6 +392,196 @@ fn draw_border(
             paint_cell(buf, bounds, x, area.y, horiz, fg, Color::Reset);
         }
     }
+}
+
+fn draw_widget(
+    buf: &mut Buffer,
+    bounds: Rect,
+    area: Rect,
+    kind: &WidgetKind,
+    color: (u8, u8, u8),
+    dim: bool,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    match kind {
+        WidgetKind::Button { border } => {
+            let (cr, cg, cb) = shade(color, dim);
+            let bg = Color::Rgb(cr, cg, cb);
+            for y in area.y..(area.y + area.height) {
+                for x in area.x..(area.x + area.width) {
+                    paint_cell(buf, bounds, x, y, ' ', Color::Reset, bg);
+                }
+            }
+            if let Some(b) = border {
+                draw_border(buf, bounds, area, b, color, dim);
+            }
+        }
+        WidgetKind::Box { border } => {
+            draw_border(buf, bounds, area, border, color, dim);
+        }
+    }
+}
+
+const MENU_ROW_H: u16 = 4;
+const PREVIEW_W: u16 = 12;
+
+fn centered_rect(screen: Rect, wanted_w: u16, wanted_h: u16) -> Rect {
+    let w = wanted_w.min(screen.width.saturating_sub(2));
+    let h = wanted_h.min(screen.height.saturating_sub(2));
+    let x = screen.x + (screen.width.saturating_sub(w)) / 2;
+    let y = screen.y + (screen.height.saturating_sub(h)) / 2;
+    Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    }
+}
+
+fn menu_area(screen: Rect, menu: &MenuState) -> Rect {
+    match menu {
+        MenuState::Choose => centered_rect(screen, 32, 2 * MENU_ROW_H + 2),
+        MenuState::Palette => {
+            let rows = palette_menu_rows().len() as u16;
+            centered_rect(screen, 46, rows * MENU_ROW_H + 2)
+        }
+        MenuState::Closed => Rect::default(),
+    }
+}
+
+fn render_menu(
+    frame: &mut Frame,
+    app_mode: &AppMode,
+    menu: &MenuState,
+    scroll: u16,
+    selected: Option<usize>,
+    current_color: (u8, u8, u8),
+) -> Rect {
+    if *menu == MenuState::Closed {
+        return Rect::default();
+    }
+    let area = menu_area(frame.area(), menu);
+
+    frame.render_widget(Clear, area);
+    let block = match menu {
+        MenuState::Choose => Block::bordered()
+            .border_type(BorderType::Rounded)
+            .title(" Mode ")
+            .title_bottom(" click to choose "),
+        _ => Block::bordered()
+            .border_type(BorderType::Rounded)
+            .title(" Widgets ")
+            .title_bottom(" click = pick · Tab/Esc = back "),
+    };
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 20 || inner.height < MENU_ROW_H {
+        return inner;
+    }
+    let buf = frame.buffer_mut();
+
+    match menu {
+        MenuState::Choose => {
+            let options: [(&str, AppMode); 2] = [
+                ("Freestyle", AppMode::Freestyle),
+                ("Widgets", AppMode::Widgets),
+            ];
+            for (i, (label, mode)) in options.iter().enumerate() {
+                let y = inner.y + (i as u16) * MENU_ROW_H;
+                let row = Rect {
+                    x: inner.x + 1,
+                    y,
+                    width: inner.width.saturating_sub(2),
+                    height: 3,
+                };
+                let is_current = *app_mode == *mode;
+                let border_color = if is_current {
+                    (0, 200, 200)
+                } else {
+                    (120, 120, 120)
+                };
+                draw_widget(
+                    buf,
+                    inner,
+                    row,
+                    &WidgetKind::Box {
+                        border: BorderKind::Rounded,
+                    },
+                    border_color,
+                    false,
+                );
+                let text = if is_current {
+                    format!("{} (current)", label)
+                } else {
+                    label.to_string()
+                };
+                let text_w = text.chars().count() as u16;
+                let tx = row.x + row.width.saturating_sub(text_w) / 2;
+                let style = if is_current {
+                    Style::default().fg(Color::Cyan).bold()
+                } else {
+                    Style::default()
+                };
+                buf.set_stringn(tx, row.y, &text, row.width as usize, style);
+            }
+        }
+        MenuState::Palette => {
+            let rows = palette_menu_rows();
+            for (i, row) in rows.iter().enumerate() {
+                let unscrolled_y = inner.y + (i as u16) * MENU_ROW_H;
+                if unscrolled_y < inner.y + scroll {
+                    continue;
+                }
+                let y = unscrolled_y - scroll;
+                if y + 3 > inner.y + inner.height {
+                    continue;
+                }
+                match row {
+                    MenuRow::Header(text) => {
+                        buf.set_stringn(
+                            inner.x + 2,
+                            y + 1,
+                            *text,
+                            (inner.width as usize).saturating_sub(2),
+                            Style::default().fg(Color::LightMagenta),
+                        );
+                    }
+                    MenuRow::Entry(index) => {
+                        let entry = &PALETTE[*index];
+                        let preview = Rect {
+                            x: inner.x + 2,
+                            y,
+                            width: PREVIEW_W,
+                            height: 3,
+                        };
+                        draw_widget(buf, inner, preview, &entry.kind, current_color, false);
+                        let is_selected = selected == Some(*index);
+                        if is_selected {
+                            buf.set_stringn(
+                                inner.x,
+                                y + 1,
+                                ">",
+                                1,
+                                Style::default().fg(Color::Cyan).bold(),
+                            );
+                        }
+                        let style = if is_selected {
+                            Style::default().fg(Color::Cyan).bold()
+                        } else {
+                            Style::default()
+                        };
+                        let label_x = inner.x + 2 + PREVIEW_W + 2;
+                        let max = (inner.x + inner.width).saturating_sub(label_x + 1) as usize;
+                        buf.set_stringn(label_x, y + 1, entry.label, max, style);
+                    }
+                }
+            }
+        }
+        MenuState::Closed => {}
+    }
+    inner
 }
 
 fn square_math(start: (u16, u16), mouse: (u16, u16)) -> (u16, u16) {
