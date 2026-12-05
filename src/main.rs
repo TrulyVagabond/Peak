@@ -524,7 +524,7 @@ fn render_menu(
                 } else {
                     Style::default()
                 };
-                buf.set_stringn(tx, row.y, &text, row.width as usize, style);
+                buf.set_stringn(tx, row.y + 1, &text, row.width as usize, style);
             }
         }
         MenuState::Palette => {
@@ -639,17 +639,17 @@ fn render_mode_hint(frame: &mut Frame, app_mode: &AppMode, selected: Option<usiz
         return;
     }
     let text = match (app_mode, selected) {
-        (AppMode::Freestyle, _) => "Freestyle · Tab: widgets".to_string(),
-        (AppMode::Widgets, Some(i)) => format!("Widgets: {} · Tab: menu", PALETTE[i].label),
-        (AppMode::Widgets, None) => "Widgets · Tab: pick a widget".to_string(),
+        (AppMode::Freestyle, _) => " Freestyle · Tab: Widgets ".to_string(),
+        (AppMode::Widgets, Some(i)) => format!(" Widgets: {} · Tab: Menu ", PALETTE[i].label),
+        (AppMode::Widgets, None) => " Widgets · Tab: Pick a Widget ".to_string(),
     };
     let text_w = text.chars().count() as u16;
-    let x = screen.width.saturating_sub(text_w + 1);
+    let x = screen.left();
     frame.render_widget(
         Paragraph::new(text),
         Rect {
             x,
-            y: 0,
+            y: screen.height.saturating_sub(1),
             width: text_w,
             height: 1,
         },
@@ -857,8 +857,8 @@ fn main() -> Result<(), io::Error> {
     let mut terminal = Terminal::new(backend)?;
 
     let mut drawn_pixels: Vec<Pixels> = Vec::new();
-    let mut undo: Vec<Vec<Pixels>> = Vec::new();
-    let mut redo: Vec<Vec<Pixels>> = Vec::new();
+    let mut undo: Vec<Snapshot> = Vec::new();
+    let mut redo: Vec<Snapshot> = Vec::new();
     let mut ghost_pixels: Vec<(u16, u16)> = Vec::new();
     let mut current_mode = FreestyleModes::Freehand;
     let mut app_mode = AppMode::Freestyle;
@@ -1084,6 +1084,35 @@ fn main() -> Result<(), io::Error> {
             } else {
                 f.render_widget(canvas, area);
             }
+
+            let canvas_bounds = if sidebar_open {
+                Rect::new(
+                    area.x,
+                    area.y,
+                    area.width.saturating_sub(sidebar_width),
+                    area.height,
+                )
+            } else {
+                area
+            };
+            render_widgets(
+                f,
+                canvas_bounds,
+                &widgets,
+                widget_start,
+                widget_end,
+                selected_widget,
+                current_color,
+            );
+            render_mode_hint(f, &app_mode, selected_widget);
+            menu_inner = render_menu(
+                f,
+                &app_mode,
+                &menu,
+                menu_scroll,
+                selected_widget,
+                current_color,
+            );
         })?;
 
         if event::poll(std::time::Duration::from_millis(16))? {
@@ -1128,15 +1157,23 @@ fn main() -> Result<(), io::Error> {
                                 widget_start = None;
                             }
                             KeyCode::Char('z') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                if let Some(snapshot) = undo.pop() {
-                                    redo.push(drawn_pixels.clone());
-                                    drawn_pixels = snapshot;
+                                if let Some(snap) = undo.pop() {
+                                    redo.push(Snapshot {
+                                        pixels: drawn_pixels.clone(),
+                                        widgets: widgets.clone(),
+                                    });
+                                    drawn_pixels = snap.pixels;
+                                    widgets = snap.widgets;
                                 }
                             }
                             KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                if let Some(snapshot) = redo.pop() {
-                                    undo.push(drawn_pixels.clone());
-                                    drawn_pixels = snapshot;
+                                if let Some(snap) = redo.pop() {
+                                    undo.push(Snapshot {
+                                        pixels: drawn_pixels.clone(),
+                                        widgets: widgets.clone(),
+                                    });
+                                    drawn_pixels = snap.pixels;
+                                    widgets = snap.widgets;
                                 }
                             }
                             KeyCode::Char('q') => break,
@@ -1166,7 +1203,10 @@ fn main() -> Result<(), io::Error> {
                             KeyCode::Char('4') => current_color = (0, 255, 0),
                             KeyCode::Char('5') => current_color = (0, 0, 255),
                             KeyCode::Delete => {
-                                undo.push(drawn_pixels.clone());
+                                undo.push(Snapshot {
+                                    pixels: drawn_pixels.clone(),
+                                    widgets: widgets.clone(),
+                                });
                                 redo.clear();
                                 drawn_pixels.clear();
                                 ghost_pixels.clear();
@@ -1263,40 +1303,6 @@ fn main() -> Result<(), io::Error> {
                             typing = true;
                             color_input.clear();
                         }
-
-                        let canvas_bounds = if sidebar_open {
-                            Rect::new(area.x, area.y, area.width - sidebar_width, area.height)
-                        } else {
-                            area
-                        };
-                        render_widgets(
-                            f,
-                            canvas_bounds,
-                            &widgets,
-                            widget_start,
-                            widget_end,
-                            selected_widget,
-                            current_color,
-                        );
-                        render_mode_hint(f, &app_mode, selected_widget);
-                        menu_inner = render_menu(
-                            f,
-                            &app_mode,
-                            &menu,
-                            menu_scroll,
-                            selected_widget,
-                            current_color,
-                        );
-                        if app_mode == AppMode::Widgets {
-                            if selected_widget.is_none() {
-                                menu = MenuState::Palette;
-                                menu_scroll = 0;
-                            } else {
-                                widget_start = Some((mx, my));
-                                widget_end = (mx, my);
-                            }
-                            continue;
-                        }
                         let on_panel = sidebar_open
                             && mx >= sidebar.x
                             && mx < sidebar.right()
@@ -1305,7 +1311,20 @@ fn main() -> Result<(), io::Error> {
                         if sidebar_drag {
                             sidebar_width = (screen.width - mx).max(25).min(screen.width / 2)
                         } else if !on_panel {
-                            undo.push(drawn_pixels.clone());
+                            if app_mode == AppMode::Widgets {
+                                if selected_widget.is_none() {
+                                    menu = MenuState::Palette;
+                                    menu_scroll = 0;
+                                } else {
+                                    widget_start = Some((mx, my));
+                                    widget_end = (mx, my);
+                                }
+                                continue;
+                            }
+                            undo.push(Snapshot {
+                                pixels: drawn_pixels.clone(),
+                                widgets: widgets.clone(),
+                            });
                             if undo.len() > 50 {
                                 undo.remove(0);
                             }
@@ -1327,6 +1346,11 @@ fn main() -> Result<(), io::Error> {
                     MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
                         let mx = mouse_event.column;
                         let my = mouse_event.row;
+
+                        if widget_start.is_some() {
+                            widget_end = (mx, my);
+                            continue;
+                        }
 
                         let screen = terminal.size()?;
                         let sidebar = Rect::new(
@@ -1372,12 +1396,43 @@ fn main() -> Result<(), io::Error> {
                             }
                         }
                     }
+                    MouseEventKind::ScrollUp => {
+                        if menu != MenuState::Closed {
+                            menu_scroll = menu_scroll.saturating_sub(MENU_ROW_H);
+                        }
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if menu != MenuState::Closed {
+                            let max = menu_max_scroll(&menu, menu_inner);
+                            menu_scroll = (menu_scroll + MENU_ROW_H).min(max);
+                        }
+                    }
 
                     MouseEventKind::Moved => {
                         mouse_pos_glow = (mouse_event.column, mouse_event.row);
                     }
 
                     MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
+                        if let Some(start) = widget_start {
+                            let rect = widget_rect_from_drag(start, widget_end);
+                            if let Some(index) = selected_widget {
+                                undo.push(Snapshot {
+                                    pixels: drawn_pixels.clone(),
+                                    widgets: widgets.clone(),
+                                });
+                                redo.clear();
+                                widgets.push(PlacedWidget {
+                                    kind: PALETTE[index].kind.clone(),
+                                    x: rect.x,
+                                    y: rect.y,
+                                    w: rect.width,
+                                    h: rect.height,
+                                    color: current_color,
+                                });
+                            }
+                            widget_start = None;
+                            continue;
+                        }
                         if current_mode == FreestyleModes::Rectangle {
                             if let Some((start_x, start_y)) = shape_start {
                                 let mx = mouse_event.column;
